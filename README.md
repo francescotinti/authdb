@@ -1,8 +1,10 @@
 # authdb
 
 Authentication building blocks for programs written in [Blaise](https://github.com/graemeg/blaise):
-password hashes, random tokens, time-based codes for a second factor (TOTP), reading JWTs, and an
-OpenID Connect client ("log in with Google, Microsoft, Keycloak…").
+password hashes, random tokens, time-based codes for a second factor (TOTP), reading JWTs, an
+OpenID Connect client ("log in with Google, Microsoft, Keycloak…"), and three stores in a database
+(personal API tokens, single-use values, the second factor of each user) on top of
+[basedb](https://github.com/francescotinti/basedb): SQLite, PostgreSQL, MySQL and MariaDB.
 It is not an official Blaise library.
 
 It grew out of [Pascal Server Pages](https://github.com/francescotinti/pascal-server-pages), moved out of the
@@ -19,6 +21,10 @@ pieces, and the program puts them together.
 | `authdb.totp` | `TotpNewSecret`, `TotpUri`, `TotpCode`, `TotpMatch`, `TotpBackupCode` (RFC 6238 and 4226); Base32 |
 | `authdb.jwt` | `JwtRead`, `TJwt`, `JwtSignedRs256`; URL-safe Base64. Reading only: nothing here issues a JWT |
 | `authdb.oidc` | `TOidcClient`: the authorization-code flow with PKCE, and the check of the ID token |
+| `authdb.tokens` | `TTokenStore`: personal tokens for an API, with scopes, expiry and revocation |
+| `authdb.once` | `TOnceStore`: single-use values with an expiry (a "reset your password" link) |
+| `authdb.secondfactor` | `TSecondFactorStore`: the secret of each user's time-based codes, and the backup codes |
+| `authdb.store` | `EAuthStore`, the error of the three stores |
 
 ## Passwords and tokens
 
@@ -98,6 +104,64 @@ end;
   the refresh token; the issuer must be written exactly as in the tokens (for Microsoft the one
   with your tenant, not `common`).
 
+## The stores
+
+A store keeps no connection and no clock: every call receives the basedb connection to work on
+and, where time matters, the present moment in seconds since 1970. So a call runs inside whatever
+transaction the caller has open, one store serves every thread once its fields are set, and a
+test can move time. The tables are the same on the four databases; the name of each is given
+when the store is created (letters, digits and underscores), and `CreateTable` creates it if it
+is not there (`TableSql` gives the text, for a migration).
+
+```pascal
+uses
+  basedb.connection, authdb.tokens, authdb.once, authdb.secondfactor;
+
+Tokens := TTokenStore.Create('api_tokens', 'tk_');
+Tokens.CreateTable(Connection);
+
+{ the only time the secret is seen: tk_<16 digits that name it>_<48 digits of secret> }
+Text := Tokens.Issue(Connection, UserId, UserVersion, 'backup script', 'orders:read', 90, Now, Token);
+
+{ at every request }
+if Tokens.WellFormed(Given) and Tokens.Find(Connection, Given, Now, UserId, UserVersion, Token) then
+begin
+  { … is the user still there, with the same UserVersion? Then: }
+  Tokens.Touch(Connection, Token, Now);
+  if Token.HasScope('orders:read') then …
+end;
+
+Tokens.List(Connection, UserId);          { not the secrets: only the SHA-256 is stored }
+Tokens.Revoke(Connection, Token.Id, UserId);
+Tokens.Purge(Connection, 30, Now);        { the revoked, and those expired for 30 days }
+```
+
+`UserVersion` is a number of yours that grows when the user's password changes: `Find` gives
+back the one the token was born under, and you refuse a token of an older version. The secret is
+compared in constant time, also for a token that does not exist.
+
+```pascal
+Once := TOnceStore.Create('once_values');
+Value := Once.Issue(Connection, 'reset', UserId, 30, Now);        { 64 digits, good for 30 minutes }
+if Once.Peek(Connection, 'reset', Value, Now, UserId) then …      { show the form }
+if Once.Consume(Connection, 'reset', Value, Now, UserId) then …   { change the password: it is spent }
+Once.Drop(Connection, 'reset', UserId);                            { the older links of this user }
+
+Factor := TSecondFactorStore.Create('second_factor', 'second_factor_codes');
+Secret := Factor.Start(Connection, UserId, Now);                   { Base32, for TotpUri and the QR code }
+if Factor.Confirm(Connection, UserId, Typed, Now, BackupCodes) then …   { active; ten backup codes, seen once }
+if Factor.IsActive(Connection, UserId) and Factor.Verify(Connection, UserId, Typed, Now) then …
+Factor.Disable(Connection, UserId);
+```
+
+A time-based code is good once (the table remembers the last time step used), a backup code is
+good once (its row is deleted); between two requests at once, one passes. The secret is stored
+readable, in Base32: it is what the codes are computed from. Encrypting it with a key of the
+program is not done here.
+
+A wrong argument is an `EAuthStore` with `Fault` and `Detail`; a database error leaves as
+basedb raised it (`EDbError`).
+
 ## Errors
 
 - `EPassword` has `Fault` (`pfEmpty`, `pfTooLong`, `pfRounds`, `pfNoRandom`).
@@ -111,10 +175,13 @@ end;
 [basedb](https://github.com/francescotinti/basedb) in the local PasBuild repository
 (`pasbuild install` in its folder).
 
-    ./build.sh            # builds and runs the tests: expected "OK (14 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (20 tests)"
     ./build.sh install    # into the local PasBuild repository
 
-`PASBUILD` and `BLAISE` say where the two programs are.
+`PASBUILD` and `BLAISE` say where the two programs are. With `AUTHDB_TEST_PG`, `AUTHDB_TEST_MYSQL`
+(MariaDB) and `AUTHDB_TEST_MYSQL8` (MySQL) set to addresses like
+`postgres://user:password@host:port/database`, the stores are tested against those servers too
+(the database is dirtied with tables named `authdb_test_…`); without them, on SQLite only.
 
 ## What is tested, and what is not
 
@@ -123,9 +190,15 @@ openssl, with a provider that never leaves the program. The whole flow over the 
 fake provider, the documents and keys of a real one over HTTPS, and the refusal of invalid
 certificates are tested in Pascal Server Pages, which uses this library.
 
-Not tested: a real login with a real provider and a real user; a machine without `libssl.so.3`.
+The stores run the same scenario on SQLite and, when the variables are set, on PostgreSQL,
+MariaDB and MySQL (done with PostgreSQL 18, MariaDB 11.8 and MySQL 8.4).
 
-## Coming
+Not tested: a real login with a real provider and a real user; a machine without `libssl.so.3`;
+two programs racing on the same code or single-use value (the statements are written so that
+one passes; it is not measured).
 
-What is stored in a database, on top of basedb: personal tokens, single-use values, the secrets
-and backup codes of the second factor. Today they are in the page engine.
+## Not here
+
+Users, sessions, roles and the rules that say which address wants whom: they belong to the
+program. Rate limits on wrong passwords, codes and tokens too: the stores answer true or false,
+and the program counts.
